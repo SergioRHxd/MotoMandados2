@@ -1,0 +1,158 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function perfil() {
+      return get(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data;
+    }
+    function es(rol) {
+      return request.auth != null && perfil().activo == true && perfil().rol == rol;
+    }
+    function cambios() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    function turno(turnoId) {
+      return get(/databases/$(database)/documents/turnos/$(turnoId)).data;
+    }
+
+    // Solo sale en camino con su caja abierta, registrando lo que pagó
+    function salida() {
+      let datos = request.resource.data;
+      return resource.data.estado == 'ASIGNADO'
+        && datos.estado == 'EN_CAMINO'
+        && datos.enCaminoEn == request.time
+        && cambios().hasOnly(['estado', 'enCaminoEn', 'compraPagada', 'turnoId'])
+        && datos.compraPagada is int
+        && datos.compraPagada >= 0
+        && datos.compraPagada <= 100000000
+        && datos.turnoId is string
+        && turno(datos.turnoId).repartidorId == request.auth.uid
+        && turno(datos.turnoId).abierta == true;
+    }
+
+    // Al entregar también se registra si se cobró y cómo pagó el cliente
+    function entrega() {
+      return resource.data.estado == 'EN_CAMINO'
+        && request.resource.data.estado == 'ENTREGADO'
+        && request.resource.data.entregadoEn == request.time
+        && request.resource.data.pagado is bool
+        && ((request.resource.data.pagado && request.resource.data.cobradoEn == request.time)
+          || (!request.resource.data.pagado && !cambios().hasAny(['cobradoEn'])))
+        && request.resource.data.formaPago in ['EFECTIVO', 'TRANSFERENCIA']
+        && cambios().hasOnly(['estado', 'entregadoEn', 'pagado', 'cobradoEn', 'formaPago']);
+    }
+
+    // Un pedido entregado o cancelado ya está cerrado
+    function abierto() {
+      return resource.data.estado in ['SIN_ASIGNAR', 'ASIGNADO', 'EN_CAMINO'];
+    }
+
+    // Único cambio permitido tras la entrega: registrar el cobro pendiente
+    function cobro() {
+      return resource.data.estado == 'ENTREGADO'
+        && resource.data.get('pagado', false) == false
+        && request.resource.data.pagado == true
+        && request.resource.data.cobradoEn == request.time
+        && cambios().hasOnly(['pagado', 'cobradoEn']);
+    }
+
+    // Con la compra ya pagada el pedido no cambia de repartidor
+    function sinTraspaso() {
+      return !('compraPagada' in resource.data)
+        || !cambios().hasAny(['repartidorId', 'turnoId']);
+    }
+
+    // Corregir una compra ya entregada, mientras su caja siga abierta
+    function correccion() {
+      return resource.data.estado in ['ENTREGADO', 'CANCELADO']
+        && cambios().hasOnly(['compraPagada'])
+        && request.resource.data.compraPagada is int
+        && request.resource.data.compraPagada >= 0
+        && turno(resource.data.turnoId).abierta == true;
+    }
+
+    match /usuarios/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow read: if es('ADMIN');
+      // El admin solo crea repartidores y les cambia el acceso o el teléfono
+      allow create: if es('ADMIN')
+        && request.resource.data.rol == 'REPARTIDOR'
+        && request.resource.data.keys().hasOnly(['nombre', 'usuario', 'rol', 'activo', 'telefono']);
+      allow update: if es('ADMIN')
+        && resource.data.rol == 'REPARTIDOR'
+        && cambios().hasOnly(['activo', 'telefono', 'nombre'])
+        && (!cambios().hasAny(['nombre'])
+          || (request.resource.data.nombre is string && request.resource.data.nombre.size() > 0));
+      // El admin edita su propio nombre y teléfono, activa su modo repartidor
+      // y registra o borra el token de su teléfono
+      allow update: if es('ADMIN')
+        && request.auth.uid == uid
+        && cambios().hasOnly(['nombre', 'telefono', 'conRuta', 'fcmToken'])
+        && request.resource.data.nombre is string
+        && request.resource.data.nombre.size() > 0
+        && (!cambios().hasAny(['conRuta']) || request.resource.data.conRuta == true);
+      // El repartidor solo registra o borra el token de su propio teléfono
+      allow update: if es('REPARTIDOR')
+        && request.auth.uid == uid
+        && cambios().hasOnly(['fcmToken']);
+      allow delete: if false;
+    }
+
+    // Cajas: las maneja el admin; el repartidor solo lee las suyas
+    match /turnos/{id} {
+      allow read: if es('ADMIN')
+        || (es('REPARTIDOR') && resource.data.repartidorId == request.auth.uid);
+      allow create: if es('ADMIN')
+        && request.resource.data.keys().hasOnly(
+          ['repartidorId', 'repartidorNombre', 'fondo', 'aportes', 'gastos', 'abierta', 'abiertoEn'])
+        && request.resource.data.fondo is int
+        && request.resource.data.fondo >= 0
+        && request.resource.data.abierta == true
+        && request.resource.data.abiertoEn == request.time;
+      // Una caja cerrada ya no cambia
+      allow update: if es('ADMIN')
+        && resource.data.abierta == true
+        && cambios().hasOnly(
+          ['aportes', 'gastos', 'abierta', 'cerradoEn', 'esperado', 'entregado', 'observaciones']);
+      allow delete: if false;
+    }
+
+    // Corte de cada día (id yyyyMMdd): solo el admin
+    match /cortes/{dia} {
+      allow read: if es('ADMIN');
+      allow create, update: if es('ADMIN')
+        && dia.matches('[0-9]{8}')
+        && request.resource.data.keys().hasOnly(
+          ['ganancia', 'gastos', 'envios', 'cobrado', 'efectivo', 'transferencia', 'cerradoEn'])
+        && request.resource.data.ganancia is int
+        && request.resource.data.gastos is int
+        && request.resource.data.envios is int
+        && request.resource.data.cobrado is int
+        && request.resource.data.efectivo is int
+        && request.resource.data.transferencia is int
+        && request.resource.data.cerradoEn == request.time;
+      allow delete: if false;
+    }
+
+    // Directorio de clientes: solo el admin
+    match /clientes/{id} {
+      allow read, delete: if es('ADMIN');
+      allow create, update: if es('ADMIN')
+        && request.resource.data.keys().hasOnly(['nombre', 'telefono', 'direccion', 'referencias', 'otros'])
+        && request.resource.data.get('otros', []) is list
+        && request.resource.data.nombre is string
+        && request.resource.data.nombre.size() > 0;
+    }
+
+    match /pedidos/{id} {
+      allow read: if es('ADMIN')
+        || (es('REPARTIDOR') && resource.data.repartidorId == request.auth.uid);
+      allow create: if es('ADMIN');
+      allow update: if es('ADMIN')
+        && ((abierto() && sinTraspaso()) || cobro() || correccion());
+      allow update: if es('REPARTIDOR')
+        && resource.data.repartidorId == request.auth.uid
+        && (salida() || entrega());
+    }
+  }
+}
